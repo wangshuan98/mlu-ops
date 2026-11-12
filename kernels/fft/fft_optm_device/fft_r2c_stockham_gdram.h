@@ -62,7 +62,7 @@ __mlu_func__ void computeMutiStageR2COnchip(DT *input, DT *output, int *factors,
   int last_stage;
 
   int sram_offset = 0;
-  int *sram_factors = (int *)(sram_buffer + sram_offset);
+  // Preserve the existing SRAM table layout; factors arrive by kernel value.
   sram_offset += FFT_MAXFACTORS * sizeof(int);
 
   DT *sram_dftmtx = (DT *)(sram_buffer + sram_offset);
@@ -88,8 +88,6 @@ __mlu_func__ void computeMutiStageR2COnchip(DT *input, DT *output, int *factors,
   last_stage = (stage_count == 1);
 
   if (__is_mpu()) {
-    __memcpy_async(sram_factors, factors, FFT_MAXFACTORS * sizeof(int),
-                   GDRAM2SRAM);
     if (twiddles_size) {
       if (load_once_twiddles) {
         __memcpy_async(sram_twiddles, twiddles, twiddles_size * sizeof(DT),
@@ -125,8 +123,10 @@ __mlu_func__ void computeMutiStageR2COnchip(DT *input, DT *output, int *factors,
   __sync_cluster();
 
   if (__is_ipu()) {
-    __memcpy(nram_factors, sram_factors, FFT_MAXFACTORS * sizeof(int),
-             SRAM2NRAM);
+    // Read the captured kernel argument with scalar accesses, not a GDRAM DMA.
+    for (int i = 0; i < FFT_MAXFACTORS; ++i) {
+      nram_factors[i] = factors[i];
+    }
     factors = nram_factors;
     if (load_once_twiddles) twiddles = sram_twiddles;
   }

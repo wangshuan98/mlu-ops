@@ -1,0 +1,170 @@
+/*************************************************************************
+ * Copyright (C) [2024] by Cambricon, Inc.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the
+ * "Software"), to deal in the Software without restriction, including
+ * without limitation the rights to use, copy, modify, merge, publish,
+ * distribute, sublicense, and/or sell copies of the Software, and to
+ * permit persons to whom the Software is furnished to do so, subject to
+ * the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included
+ * in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+ * OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+ * CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+ * TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+ * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ *************************************************************************/
+
+#include <cstring>
+#include "mlu.h"
+#include "kernels/fft/fft.h"
+#include "kernels/fft/fft_optm_device/fft_generate_dft.h"
+
+__nram__ unsigned char nram_buffer[MAX_NRAM_SIZE];
+
+// Port of fftGenerateDftMatrix: one task owns a unique radix, with a stride
+// when there are fewer tasks than matrices. Task zero always writes the header.
+__mlu_global__ void MLUKernelGenerateDftTable(FFTKernelFactors factors,
+                                              float *output, int direction) {
+  if (__is_mpu()) return;
+  constexpr int table_bytes =
+      ((MAX_DFT_MATRIX_NR + 1) * sizeof(dft_table_entry) + NFU_ALIGN_SIZE - 1) /
+      NFU_ALIGN_SIZE * NFU_ALIGN_SIZE;
+  constexpr int seen_bytes =
+      ((FFT_MAX_SMALL_RADIX + 1) * sizeof(int) + NFU_ALIGN_SIZE - 1) /
+      NFU_ALIGN_SIZE * NFU_ALIGN_SIZE;
+  constexpr int matrix_elements = 2 * FFT_MAX_SMALL_RADIX * FFT_MAX_SMALL_RADIX;
+  // constexpr int scratch_bytes = 7 * FFT_MAX_SMALL_RADIX * sizeof(float);
+
+  auto *table = reinterpret_cast<dft_table_entry *>(nram_buffer);
+  auto *seen = reinterpret_cast<int *>(nram_buffer + table_bytes);
+  auto *matrix =
+      reinterpret_cast<float *>(nram_buffer + table_bytes + seen_bytes);
+  float *vectors = matrix + matrix_elements;
+  FFTDftScratch scratch = {
+      vectors,
+      vectors + FFT_MAX_SMALL_RADIX,
+      vectors + 2 * FFT_MAX_SMALL_RADIX,
+      vectors + 3 * FFT_MAX_SMALL_RADIX,
+      vectors + 4 * FFT_MAX_SMALL_RADIX,
+      vectors + 5 * FFT_MAX_SMALL_RADIX,
+      reinterpret_cast<int32_t *>(vectors + 6 * FFT_MAX_SMALL_RADIX)};
+  const int count = buildFFTDftTable(factors, table, seen);
+  if (count < 0) return;  // Plan creation validates the factors before execution.
+  if (taskId == 0) {
+    __memcpy(output, table, (MAX_DFT_MATRIX_NR + 1) * sizeof(dft_table_entry),
+             NRAM2GDRAM);
+  }
+  for (int index = taskId; index < count; index += taskDim) {
+    const int radix = table[index].radix;
+    const int k_align = 64 / sizeof(float);
+    const int align_k = (radix + k_align - 1) / k_align * k_align;
+    prepareFFTDftRoots(radix, direction, scratch);
+    for (int row = 0; row < radix; ++row) {
+      generateFFTDftRow(radix, row, radix, align_k, false, scratch);
+      __sync_compute();
+      __memcpy(matrix + row * align_k, scratch.real_row,
+               align_k * sizeof(float), NRAM2NRAM);
+      __memcpy(matrix + (radix + row) * align_k, scratch.imag_row,
+               align_k * sizeof(float), NRAM2NRAM);
+    }
+    __memcpy(output + 2 * table[index].offset, matrix,
+             2 * radix * align_k * sizeof(float), NRAM2GDRAM);
+  }
+}
+
+// Ports of fftGenerateDftMatrixKernelNoPad, fftGenerateHalfDftMatrixKernelNoPad
+// and fftGenerateC2RDftMatrixKernelNoPad. Dense tables have no table header.
+template <typename DT>
+__mlu_global__ void MLUKernelGenerateDenseDft(int radix, FFTDftMatrixMode mode,
+                                              int direction, DT *output) {
+  if (__is_mpu()) return;
+  // Align float scratch for both float and half vector conversion, matching
+  // the padded conversion lengths used by the existing DFT generators.
+  const int vector_align = NFU_ALIGN_SIZE / sizeof(half);
+  const int vector_size = (radix + vector_align - 1) / vector_align * vector_align;
+  float *vectors = reinterpret_cast<float *>(nram_buffer);
+  FFTDftScratch scratch = {
+      vectors,
+      vectors + vector_size,
+      vectors + 2 * vector_size,
+      vectors + 3 * vector_size,
+      vectors + 4 * vector_size,
+      vectors + 5 * vector_size,
+      reinterpret_cast<int32_t *>(vectors + 6 * vector_size)};
+  prepareFFTDftRoots(radix, direction, scratch);
+  const int rows = mode == FFT_DFT_R2C ? radix / 2 + 1 : radix;
+  const int columns = mode == FFT_DFT_C2R ? radix / 2 + 1 : radix;
+  for (int row = taskId; row < rows; row += taskDim) {
+    generateFFTDftRow(radix, row, columns, vector_size, mode == FFT_DFT_C2R,
+                      scratch);
+    DT *real = reinterpret_cast<DT *>(scratch.real_row);
+    DT *imag = reinterpret_cast<DT *>(scratch.imag_row);
+    if (sizeof(DT) != sizeof(float)) {
+      __bang_float2half_rn(reinterpret_cast<half *>(real), scratch.real_row,
+                           vector_size);
+      __bang_float2half_rn(reinterpret_cast<half *>(imag), scratch.imag_row,
+                           vector_size);
+    }
+    __sync_compute();
+    const int real_offset =
+        mode == FFT_DFT_C2R ? row * 2 * columns : row * columns;
+    const int imag_offset =
+        mode == FFT_DFT_C2R ? real_offset + columns : (rows + row) * columns;
+    __memcpy(output + real_offset, real, columns * sizeof(DT), NRAM2GDRAM);
+    __memcpy(output + imag_offset, imag, columns * sizeof(DT), NRAM2GDRAM);
+  }
+}
+
+mluOpStatus_t kernelGenerateDftTable(mluOpHandle_t handle, const int *factors,
+                                     void *output, int direction) {
+  // computeResourceByStrategy has validated the factors during plan creation.
+  FFTKernelFactors args;
+  std::memcpy(args.factors, factors, sizeof(args.factors));
+
+  cnrtDim3_t k_dim;
+  k_dim.x = handle->core_num_per_cluster;
+  k_dim.y = mluop::runtime::getClusterLimitCapability(handle);
+  k_dim.z = 1;
+  cnrtFunctionType_t k_type = cnrtFuncTypeUnion1;
+
+  KERNEL_CHECK(
+      (MLUKernelGenerateDftTable<<<k_dim, k_type, handle->queue>>>(
+          args, static_cast<float *>(output), direction)));
+  return MLUOP_STATUS_SUCCESS;
+}
+
+mluOpStatus_t kernelGenerateDenseDft(mluOpHandle_t handle, int radix,
+                                     FFTDftMatrixMode mode, int direction,
+                                     mluOpDataType_t dtype, void *output) {
+  // MANY_DIST1_2D is selected only when both dimensions are less than 200.
+  if (radix < 1 || radix >= 200 ||
+      (mode != FFT_DFT_FULL && mode != FFT_DFT_R2C && mode != FFT_DFT_C2R)) {
+    return MLUOP_STATUS_NOT_SUPPORTED;
+  }
+
+  cnrtDim3_t k_dim;
+  k_dim.x = handle->core_num_per_cluster;
+  k_dim.y = mluop::runtime::getClusterLimitCapability(handle);
+  k_dim.z = 1;
+  cnrtFunctionType_t k_type = cnrtFuncTypeUnion1;
+
+  if (dtype == MLUOP_DTYPE_FLOAT) {
+    KERNEL_CHECK((MLUKernelGenerateDenseDft<float>
+                  <<<k_dim, k_type, handle->queue>>>(
+                      radix, mode, direction, static_cast<float *>(output))));
+  } else if (dtype == MLUOP_DTYPE_HALF) {
+    KERNEL_CHECK((MLUKernelGenerateDenseDft<half>
+                  <<<k_dim, k_type, handle->queue>>>(
+                      radix, mode, direction, static_cast<half *>(output))));
+  } else {
+    return MLUOP_STATUS_NOT_SUPPORTED;
+  }
+  return MLUOP_STATUS_SUCCESS;
+}
